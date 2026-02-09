@@ -9,3 +9,4 @@ model/*.json
 
 .DS_Store
 Thumbs.db
+quiz_data.json

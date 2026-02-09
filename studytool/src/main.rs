@@ -38,10 +38,10 @@ impl QuizData {
                             println!("✓ Loaded existing quiz data from {}", DATA_FILE);
                             return data;
                         }
-                        Err(e) => println!("⚠ Error parsing {}: {}", DATA_FILE, e),
+                        Err(e) => println!("Error parsing {}: {}", DATA_FILE, e),
                     }
                 }
-                Err(e) => println!("⚠ Error reading {}: {}", DATA_FILE, e),
+                Err(e) => println!("Error reading {}: {}", DATA_FILE, e),
             }
         }
         println!("Creating new quiz data...");
@@ -54,6 +54,31 @@ impl QuizData {
         fs::write(DATA_FILE, json)?;
         println!("✓ Saved to {}", DATA_FILE);
         Ok(())
+    }
+
+    // Find category name case-insensitively, returns the actual stored name
+    fn find_category_name(&self, input: &str) -> Option<String> {
+        let input_lower = input.to_lowercase();
+        self.categories.keys()
+            .find(|key| key.to_lowercase() == input_lower)
+            .map(|s| s.clone())
+    }
+
+    // Check if category exists (case-insensitive)
+    fn has_category(&self, input: &str) -> bool {
+        self.find_category_name(input).is_some()
+    }
+
+    // Get category questions (case-insensitive)
+    fn get_category(&self, input: &str) -> Option<&Vec<(String, String)>> {
+        self.find_category_name(input)
+            .and_then(|name| self.categories.get(&name))
+    }
+
+    // Get mutable category questions (case-insensitive)
+    fn get_category_mut(&mut self, input: &str) -> Option<&mut Vec<(String, String)>> {
+        self.find_category_name(input)
+            .and_then(move |name| self.categories.get_mut(&name))
     }
 }
 
@@ -265,16 +290,26 @@ fn add_questions_to_category(data: &mut QuizData) -> io::Result<()> {
     display_categories(data);
     
     println!("\nEnter category name (or type 'cancel' to go back):");
-    let category = read_line("Category: ")?;
+    let category_input = read_line("Category: ")?;
     
-    if category == "cancel" {
+    if category_input == "cancel" {
         return Ok(());
     }
 
-    if category.is_empty() {
-        println!("⚠ Category name cannot be empty.");
+    if category_input.is_empty() {
+        println!("Category name cannot be empty.");
+        wait_for_enter_and_clear();
         return Ok(());
     }
+
+    // Find existing category or use the input as new category name
+    let category = if let Some(existing_name) = data.find_category_name(&category_input) {
+        println!("✓ Found existing category: {}", existing_name);
+        existing_name
+    } else {
+        println!("✓ Creating new category: {}", category_input);
+        category_input.clone()
+    };
 
     let questions = data.categories.entry(category.clone()).or_insert_with(Vec::new);
     let initial_count = questions.len();
@@ -282,11 +317,12 @@ fn add_questions_to_category(data: &mut QuizData) -> io::Result<()> {
     println!("\n-----------------------------------------");
     println!(" Adding questions to category: {}", category);
     println!(" Enter 'done' when finished.");
+    println!(" Type 'newline' for line breaks.");
     println!("-----------------------------------------");
 
     loop {
         println!("\nEnter your question:");
-        let question = read_line("Q: ")?;
+        let question = read_input("Q: ")?;
 
         if question == "done" {
             break;
@@ -299,12 +335,12 @@ fn add_questions_to_category(data: &mut QuizData) -> io::Result<()> {
         let answer = read_input("Enter your answer: ")?;
 
         if answer.is_empty() {
-            println!("⚠ Answer cannot be empty. Question not added.");
+            println!("Answer cannot be empty. Question not added.");
             continue;
         }
 
         questions.push((question, answer));
-        println!("✓ Added! Total in '{}': {}", category, questions.len());
+        println!("✓ Added as Question #{}! Total in '{}': {}", questions.len(), category, questions.len());
     }
 
     let added = questions.len() - initial_count;
@@ -314,37 +350,192 @@ fn add_questions_to_category(data: &mut QuizData) -> io::Result<()> {
     Ok(())
 }
 
-fn select_category_for_quiz(data: &QuizData) -> Option<(String, Vec<(String, String)>)> {
-    display_categories(data);
-
-    if data.categories.is_empty() {
-        println!("\n⚠ No categories available. Please add questions first.");
-        return None;
-    }
-
-    println!("\nEnter category name to practice (or 'all' for all categories, 'cancel' to go back):");
-    let mut input = String::new();
-    if io::stdin().read_line(&mut input).is_err() {
-        return None;
-    }
-    
-    let choice = input.trim();
-    
-    if choice == "cancel" {
-        return None;
-    }
-
-    if choice == "all" {
-        // Combine all questions from all categories
-        let mut all_questions = Vec::new();
-        for questions in data.categories.values() {
-            all_questions.extend(questions.clone());
+fn view_and_edit_questions(data: &mut QuizData) -> io::Result<()> {
+    loop {
+        display_categories(data);
+        
+        if data.categories.is_empty() {
+            println!("\nNo categories available.");
+            wait_for_enter_and_clear();
+            return Ok(());
         }
-        return Some(("All Categories".to_string(), all_questions));
+
+        println!("\nEnter category name to view/edit (or 'cancel' to go back):");
+        let category_input = read_line("Category: ")?;
+        
+        if category_input == "cancel" {
+            return Ok(());
+        }
+
+        if let Some(category) = data.find_category_name(&category_input) {
+            // Category found, proceed to edit menu
+            edit_category_questions(data, &category)?;
+            break;
+        } else {
+            println!("❌ Error: Category '{}' not found.", category_input);
+            println!("Please enter an exact category name from the list above (case insensitive).");
+            wait_for_enter_and_clear();
+            continue; // Loop back to show categories again
+        }
     }
 
-    data.categories.get(choice)
-        .map(|questions| (choice.to_string(), questions.clone()))
+    Ok(())
+}
+
+fn edit_category_questions(data: &mut QuizData, category: &str) -> io::Result<()> {
+    loop {
+        print!("\x1B[2J\x1B[H"); // Clear screen
+        
+        let questions = data.categories.get(category).unwrap();
+        
+        println!("\n╔════════════════════════════════════╗");
+        println!("║  Category: {:<24}║", category);
+        println!("╚════════════════════════════════════╝\n");
+
+        if questions.is_empty() {
+            println!("  (No questions in this category)");
+        } else {
+            for (idx, (q, a)) in questions.iter().enumerate() {
+                println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+                println!("Question #{}", idx + 1);
+                println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+                println!("Q: {}", q);
+                println!("A: {}", a);
+                println!();
+            }
+        }
+
+        println!("\n─────────────────────────────────────");
+        println!("Options:");
+        println!("  • Enter a number to edit that question");
+        println!("  • Type 'delete <number>' to delete a question");
+        println!("  • Type 'back' to return to main menu");
+        println!("─────────────────────────────────────");
+        
+        let input = read_line("\nYour choice: ")?;
+        
+        if input == "back" {
+            break;
+        }
+
+        // Check for delete command
+        if input.starts_with("delete ") {
+            let num_str = input.trim_start_matches("delete ").trim();
+            if let Ok(num) = num_str.parse::<usize>() {
+                let questions = data.categories.get(category).unwrap();
+                if num > 0 && num <= questions.len() {
+                    let questions = data.categories.get_mut(category).unwrap();
+                    let (q, _) = questions.remove(num - 1);
+                    println!("Deleted question #{}: {}", num, q);
+                    data.save()?;
+                    wait_for_enter_and_clear();
+                } else {
+                    println!("Invalid question number. Must be between 1 and {}", questions.len());
+                    wait_for_enter_and_clear();
+                }
+            } else {
+                println!("Invalid number format.");
+                wait_for_enter_and_clear();
+            }
+            continue;
+        }
+
+        // Try to parse as question number to edit
+        if let Ok(num) = input.parse::<usize>() {
+            let questions = data.categories.get(category).unwrap();
+            if num > 0 && num <= questions.len() {
+                println!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+                println!("Editing Question #{}", num);
+                println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+                
+                let questions = data.categories.get_mut(category).unwrap();
+                let (old_q, old_a) = &questions[num - 1];
+                
+                println!("\nCurrent Question: {}", old_q);
+                println!("Current Answer: {}", old_a);
+                println!("\n(Press Enter to keep current value, or type new value)");
+                println!("(Type 'newline' for line breaks)");
+                
+                let new_q = read_input("\nNew Question: ")?;
+                let new_question = if new_q.trim().is_empty() {
+                    old_q.clone()
+                } else {
+                    new_q
+                };
+                
+                let new_a = read_input("\nNew Answer: ")?;
+                let new_answer = if new_a.trim().is_empty() {
+                    old_a.clone()
+                } else {
+                    new_a
+                };
+                
+                questions[num - 1] = (new_question, new_answer);
+                println!("\nUpdated question #{}!", num);
+                data.save()?;
+                wait_for_enter_and_clear();
+            } else {
+                println!("Invalid question number. Must be between 1 and {}", questions.len());
+                wait_for_enter_and_clear();
+            }
+        } else {
+            println!("Invalid input. Enter a number, 'delete <number>', or 'back'.");
+            wait_for_enter_and_clear();
+        }
+    }
+
+    Ok(())
+}
+
+fn select_category_for_quiz(data: &QuizData) -> Option<(String, Vec<(String, String)>)> {
+    if data.categories.is_empty() {
+        println!("\nNo categories available. Please add questions first.");
+        wait_for_enter_and_clear();
+        return None;
+    }
+
+    // If only one category exists, automatically select it
+    if data.categories.len() == 1 {
+        let (category_name, questions) = data.categories.iter().next().unwrap();
+        println!("\n✓ Auto-selecting only category: {}", category_name);
+        return Some((category_name.clone(), questions.clone()));
+    }
+
+    // Multiple categories - show selection menu
+    loop {
+        display_categories(data);
+
+        println!("\nEnter category name to practice (or 'all' for all categories, 'cancel' to go back):");
+        let mut input = String::new();
+        if io::stdin().read_line(&mut input).is_err() {
+            return None;
+        }
+        
+        let choice = input.trim();
+        
+        if choice == "cancel" {
+            return None;
+        }
+
+        if choice.to_lowercase() == "all" {
+            // Combine all questions from all categories
+            let mut all_questions = Vec::new();
+            for questions in data.categories.values() {
+                all_questions.extend(questions.clone());
+            }
+            return Some(("All Categories".to_string(), all_questions));
+        }
+
+        if let Some(category_name) = data.find_category_name(choice) {
+            let questions = data.categories.get(&category_name).unwrap();
+            return Some((category_name.clone(), questions.clone()));
+        } else {
+            println!("❌ Error: Category '{}' not found.", choice);
+            println!("Please enter an exact category name from the list above (case insensitive), or type 'all' or 'cancel'.");
+            wait_for_enter_and_clear();
+            // Loop continues to show categories again
+        }
+    }
 }
 
 fn run_quiz(data: &QuizData, api_key: &str) -> io::Result<()> {
@@ -354,12 +545,13 @@ fn run_quiz(data: &QuizData, api_key: &str) -> io::Result<()> {
     };
 
     if arr.is_empty() {
-        println!("\n⚠ No questions available in this category.");
+        println!("\nNo questions available in this category.");
+        wait_for_enter_and_clear();
         return Ok(());
     }
 
-    println!("\n🎯 Starting quiz for: {}", category_name);
-    println!("📊 Total questions: {}\n", arr.len());
+    println!("\nStarting quiz for: {}", category_name);
+    println!("Total questions: {}\n", arr.len());
     
     let client = reqwest::blocking::Client::new();
 
@@ -381,7 +573,7 @@ fn run_quiz(data: &QuizData, api_key: &str) -> io::Result<()> {
 
         println!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
         println!("📝 Question {}/{}", current_position, arr.len());
-        println!("━━━━━━━━���━━━━━━━━━━━━━━━━━━━━━");
+        println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
         println!("{}", question);
         println!();
 
@@ -395,18 +587,18 @@ fn run_quiz(data: &QuizData, api_key: &str) -> io::Result<()> {
         match check_answer_with_groq(&client, question, answer, user_answer.trim(), api_key) {
             Ok(is_correct) => {
                 if is_correct {
-                    println!("✅ Correct! Your answer is semantically accurate.");
+                    println!("Correct! Your answer is semantically accurate.");
                 } else {
-                    println!("❌ Incorrect. Expected answer:\n{}", answer);
+                    println!("Incorrect. Expected answer:\n{}", answer);
                 }
             }
             Err(e) => {
-                println!("⚠ Error checking answer: {}", e);
+                println!("Error checking answer: {}", e);
                 println!("Falling back to exact match...");
                 if user_answer.trim() == answer {
-                    println!("✅ Correct!");
+                    println!("Correct!");
                 } else {
-                    println!("❌ Wrong! The answer was:\n{}", answer);
+                    println!("Wrong! The answer was:\n{}", answer);
                 }
             }
         }
@@ -421,10 +613,11 @@ fn main_menu(data: &mut QuizData, api_key: &str) -> io::Result<bool> {
     println!("\n╔════════════════════════════════════╗");
     println!("║     GROQ QUIZ ASSISTANT            ║");
     println!("╚════════════════════════════════════╝");
-    println!("\n1. Add/Edit Questions");
-    println!("2. Start Quiz");
-    println!("3. View Categories");
-    println!("4. Exit");
+    println!("\n1. Add Questions");
+    println!("2. View/Edit Questions");
+    println!("3. Start Quiz");
+    println!("4. View Categories");
+    println!("5. Exit");
     println!("\nChoice: ");
 
     let mut choice = String::new();
@@ -435,18 +628,21 @@ fn main_menu(data: &mut QuizData, api_key: &str) -> io::Result<bool> {
             add_questions_to_category(data)?;
         }
         "2" => {
-            run_quiz(data, api_key)?;
+            view_and_edit_questions(data)?;
         }
         "3" => {
+            run_quiz(data, api_key)?;
+        }
+        "4" => {
             display_categories(data);
             wait_for_enter_and_clear();
         }
-        "4" => {
+        "5" => {
             println!("\n👋 Goodbye!");
             return Ok(false);
         }
         _ => {
-            println!("⚠ Invalid choice. Please try again.");
+            println!("Invalid choice. Please try again.");
         }
     }
 
