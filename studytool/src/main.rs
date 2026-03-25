@@ -17,15 +17,41 @@ use serde::{Deserialize, Serialize};
 
 const DATA_FILE: &str = "quiz_data.json";
 
+#[derive(Serialize, Deserialize, Clone)]
+struct QuestionStats {
+    #[serde(default)]
+    correct_count: u32,
+    #[serde(default)]
+    incorrect_count: u32,
+    #[serde(default)]
+    last_answered: String,
+    #[serde(default)]
+    marked_for_reinforcement: bool,
+}
+
+impl Default for QuestionStats {
+    fn default() -> Self {
+        QuestionStats {
+            correct_count: 0,
+            incorrect_count: 0,
+            last_answered: String::new(),
+            marked_for_reinforcement: false,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct QuizData {
     categories: HashMap<String, Vec<(String, String)>>,
+    #[serde(default)]
+    question_stats: HashMap<String, QuestionStats>, // Maps "category:question" to stats
 }
 
 impl QuizData {
     fn new() -> Self {
         QuizData {
             categories: HashMap::new(),
+            question_stats: HashMap::new(),
         }
     }
 
@@ -56,7 +82,60 @@ impl QuizData {
         Ok(())
     }
 
-    // Find category name case-insensitively, returns the actual stored name
+    fn get_question_key(category: &str, question: &str) -> String {
+        format!("{}:{}", category, question)
+    }
+
+    fn mark_answer(&mut self, category: &str, question: &str, is_correct: bool) {
+        let key = Self::get_question_key(category, question);
+        let stats = self.question_stats.entry(key).or_insert_with(QuestionStats::default);
+        
+        if is_correct {
+            stats.correct_count += 1;
+            stats.marked_for_reinforcement = false; // Clear reinforcement flag on correct
+        } else {
+            stats.incorrect_count += 1;
+            stats.marked_for_reinforcement = true; // Mark for reinforcement on wrong
+        }
+        
+        stats.last_answered = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    }
+
+    fn get_wrong_questions(&self, category: &str) -> Vec<(String, String)> {
+        if let Some(questions) = self.categories.get(category) {
+            questions
+                .iter()
+                .filter(|(q, _)| {
+                    let key = Self::get_question_key(category, q);
+                    if let Some(stats) = self.question_stats.get(&key) {
+                        stats.marked_for_reinforcement && stats.incorrect_count > 0
+                    } else {
+                        false
+                    }
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn check_if_learnt(&mut self, category: &str, question: &str) -> bool {
+        let key = Self::get_question_key(category, question);
+        if let Some(stats) = self.question_stats.get_mut(&key) {
+            // If user has answered correctly at least 3 times in a row (or 2 correct after multiple wrongs)
+            if stats.correct_count >= 2 && stats.incorrect_count > 0 {
+                let ratio = stats.correct_count as f32 / (stats.correct_count + stats.incorrect_count) as f32;
+                // Mark as learnt if >80% correct rate and has had wrong answers before
+                if ratio > 0.8 {
+                    stats.marked_for_reinforcement = false;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn find_category_name(&self, input: &str) -> Option<String> {
         let input_lower = input.to_lowercase();
         self.categories.keys()
@@ -64,18 +143,15 @@ impl QuizData {
             .map(|s| s.clone())
     }
 
-    // Check if category exists (case-insensitive)
     fn has_category(&self, input: &str) -> bool {
         self.find_category_name(input).is_some()
     }
 
-    // Get category questions (case-insensitive)
     fn get_category(&self, input: &str) -> Option<&Vec<(String, String)>> {
         self.find_category_name(input)
             .and_then(|name| self.categories.get(&name))
     }
 
-    // Get mutable category questions (case-insensitive)
     fn get_category_mut(&mut self, input: &str) -> Option<&mut Vec<(String, String)>> {
         self.find_category_name(input)
             .and_then(move |name| self.categories.get_mut(&name))
@@ -112,6 +188,11 @@ fn check_answer_with_groq(
     user_answer: &str,
     api_key: &str,
 ) -> Result<bool, Box<dyn std::error::Error>> {
+    // Empty answers are immediately wrong
+    if user_answer.trim().is_empty() {
+        return Ok(false);
+    }
+
     let prompt = format!(
         "Question: {}\n\nCorrect answer: {}\n\nUser's answer: {}\n\nIs the user's answer semantically correct? Does it convey the same meaning as the correct answer, even if worded differently? Respond with ONLY 'YES' or 'NO'.",
         question, answer, user_answer
@@ -151,6 +232,184 @@ fn check_answer_with_groq(
         .to_uppercase();
 
     Ok(answer.contains("YES"))
+}
+
+fn generate_follow_up_questions(
+    client: &reqwest::blocking::Client,
+    existing_questions: &[(String, String)],
+    num_questions: usize,
+    difficulty: &str,
+    api_key: &str,
+) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    let mut context = String::new();
+    for (idx, (q, a)) in existing_questions.iter().enumerate() {
+        context.push_str(&format!("Q{}: {}\nA{}: {}\n\n", idx + 1, q, idx + 1, a));
+    }
+
+    let difficulty_instruction = match difficulty {
+        "easy" => "Generate EASY follow-up questions. These should test basic understanding and recall of the concepts.",
+        "moderate" => "Generate MODERATE follow-up questions. These should test comprehension and simple application of concepts.",
+        "difficult" => "Generate DIFFICULT follow-up questions. These should test deep understanding, synthesis, and critical thinking about the concepts.",
+        _ => "Generate follow-up questions of mixed difficulty.",
+    };
+
+    let prompt = format!(
+        "Based on these existing questions and answers about a specific topic:\n\n{}\n\n{}\n\nGenerate exactly {} new question and answer pairs on the SAME TOPIC.\n\nIMPORTANT RULES:\n- Every question MUST have a clear, definitive answer\n- Questions and answers must match and be related to each other\n- Do NOT generate questions without knowing the answer\n- Do NOT include unanswerable or ambiguous questions\n- Format EXACTLY as follows with no other text:\n\nQ1: [question]\nA1: [answer]\nQ2: [question]\nA2: [answer]\n\n(continue this pattern for all {} questions)\n\nNever deviate from this format.",
+        context, difficulty_instruction, num_questions, num_questions
+    );
+
+    let request_body = GroqRequest {
+        model: "llama-3.3-70b-versatile".to_string(),
+        messages: vec![
+            Message {
+                role: "system".to_string(),
+                content: "You are an expert educator generating high-quality follow-up questions. CRITICAL: You MUST generate questions with clear answers. Never generate unanswerable questions or hallucinate. Every question you generate must have a definitive correct answer that matches the context provided. Strictly follow the format requested.".to_string(),
+            },
+            Message {
+                role: "user".to_string(),
+                content: prompt,
+            },
+        ],
+        temperature: 0.5,
+    };
+
+    let response = client
+        .post("https://api.groq.com/openai/v1/chat/completions")
+        .header("Authorization", format!("Bearer {}", api_key))
+        .header("Content-Type", "application/json")
+        .json(&request_body)
+        .send()?;
+
+    let groq_response: GroqResponse = response.json()?;
+
+    let content = groq_response
+        .choices
+        .first()
+        .ok_or("No response from API")?
+        .message
+        .content
+        .trim();
+
+    let mut questions = Vec::new();
+    let lines: Vec<&str> = content.lines().collect();
+    
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        
+        if line.starts_with("Q") && line.contains(":") {
+            if let Some(question_text) = line.split(':').nth(1) {
+                let question = question_text.trim().to_string();
+                
+                if !question.is_empty() {
+                    if i + 1 < lines.len() {
+                        let answer_line = lines[i + 1].trim();
+                        if answer_line.starts_with("A") && answer_line.contains(":") {
+                            if let Some(answer_text) = answer_line.split(':').nth(1) {
+                                let answer = answer_text.trim().to_string();
+                                if !answer.is_empty() {
+                                    questions.push((question, answer));
+                                    i += 2;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if questions.is_empty() {
+        return Err("Failed to parse generated questions from API response".into());
+    }
+
+    Ok(questions)
+}
+
+fn generate_reinforcement_questions(
+    client: &reqwest::blocking::Client,
+    wrong_questions: &[(String, String)],
+    api_key: &str,
+) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    let mut context = String::new();
+    context.push_str("The user has been getting these questions WRONG and needs to master them:\n\n");
+    for (idx, (q, a)) in wrong_questions.iter().enumerate() {
+        context.push_str(&format!("Q{}: {}\nA{}: {}\n\n", idx + 1, q, idx + 1, a));
+    }
+
+    let num_questions = wrong_questions.len().max(1).min(5);
+
+    let prompt = format!(
+        "{}\nBased on analyzing what the user is struggling with, generate {} targeted follow-up questions that will help them understand these concepts better. Focus on:\n1. Common misconceptions related to these topics\n2. Questions that test the same concepts from different angles\n3. Questions that build foundational understanding\n\nIMPORTANT:\n- Every question MUST have a clear answer\n- Questions should address the specific gaps shown in the wrong answers\n- Format EXACTLY as follows:\n\nQ1: [question]\nA1: [answer]\nQ2: [question]\nA2: [answer]\n\n(continue for {} questions)\n\nNever deviate from this format.",
+        context, num_questions, num_questions
+    );
+
+    let request_body = GroqRequest {
+        model: "llama-3.3-70b-versatile".to_string(),
+        messages: vec![
+            Message {
+                role: "system".to_string(),
+                content: "You are an expert educator analyzing student misconceptions. Generate targeted reinforcement questions that address specific learning gaps. Every question MUST have a definitive answer. Never hallucinate or generate unanswerable questions.".to_string(),
+            },
+            Message {
+                role: "user".to_string(),
+                content: prompt,
+            },
+        ],
+        temperature: 0.6,
+    };
+
+    let response = client
+        .post("https://api.groq.com/openai/v1/chat/completions")
+        .header("Authorization", format!("Bearer {}", api_key))
+        .header("Content-Type", "application/json")
+        .json(&request_body)
+        .send()?;
+
+    let groq_response: GroqResponse = response.json()?;
+
+    let content = groq_response
+        .choices
+        .first()
+        .ok_or("No response from API")?
+        .message
+        .content
+        .trim();
+
+    let mut questions = Vec::new();
+    let lines: Vec<&str> = content.lines().collect();
+    
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        
+        if line.starts_with("Q") && line.contains(":") {
+            if let Some(question_text) = line.split(':').nth(1) {
+                let question = question_text.trim().to_string();
+                
+                if !question.is_empty() {
+                    if i + 1 < lines.len() {
+                        let answer_line = lines[i + 1].trim();
+                        if answer_line.starts_with("A") && answer_line.contains(":") {
+                            if let Some(answer_text) = answer_line.split(':').nth(1) {
+                                let answer = answer_text.trim().to_string();
+                                if !answer.is_empty() {
+                                    questions.push((question, answer));
+                                    i += 2;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    Ok(questions)
 }
 
 struct RawModeGuard;
@@ -321,7 +580,6 @@ fn add_questions_to_category(data: &mut QuizData) -> io::Result<()> {
         return Ok(());
     }
 
-    // Find existing category or use the input as new category name
     let category = if let Some(existing_name) = data.find_category_name(&category_input) {
         println!("Found existing category: {}", existing_name);
         existing_name
@@ -369,6 +627,282 @@ fn add_questions_to_category(data: &mut QuizData) -> io::Result<()> {
     Ok(())
 }
 
+fn run_generated_quiz(
+    generated_questions: Vec<(String, String)>,
+    category_name: &str,
+    data: &mut QuizData,
+    api_key: &str,
+) -> io::Result<(Vec<(String, String)>, Vec<(String, String)>)> {
+    if generated_questions.is_empty() {
+        println!("\nNo questions to quiz.");
+        wait_for_enter_and_clear();
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    println!("\nStarting generated quiz for: {}", category_name);
+    println!("Total questions: {}\n", generated_questions.len());
+    
+    let client = reqwest::blocking::Client::new();
+
+    let mut question_order: Vec<usize> = (0..generated_questions.len()).collect();
+    question_order.shuffle(&mut rand::thread_rng());
+    let mut current_position = 0;
+    let mut correct = Vec::new();
+    let mut incorrect = Vec::new();
+
+    loop {
+        if current_position >= question_order.len() {
+            println!("\nAll questions completed!\n");
+            break;
+        }
+
+        let index = question_order[current_position];
+        current_position += 1;
+
+        let (question, answer) = &generated_questions[index];
+
+        println!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+        println!("Question {}/{}", current_position, generated_questions.len());
+        println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+        println!("{}", question);
+        println!();
+
+        let user_answer = read_input("Your answer (or type 'quit' to exit): ")?;
+
+        if user_answer.trim() == "quit" {
+            println!("\nQuiz ended early.");
+            break;
+        }
+
+        println!("Checking...");
+        match check_answer_with_groq(&client, question, answer, user_answer.trim(), api_key) {
+            Ok(is_correct) => {
+                if is_correct {
+                    println!("✓ Correct! Your answer is semantically accurate.");
+                    correct.push((question.clone(), answer.clone()));
+                    data.mark_answer(category_name, question, true);
+                } else {
+                    println!("✗ Incorrect. Expected answer:\n{}", answer);
+                    incorrect.push((question.clone(), answer.clone()));
+                    data.mark_answer(category_name, question, false);
+                }
+            }
+            Err(e) => {
+                println!("Error checking answer: {}", e);
+                println!("Falling back to exact match...");
+                if user_answer.trim() == answer {
+                    println!("✓ Correct!");
+                    correct.push((question.clone(), answer.clone()));
+                    data.mark_answer(category_name, question, true);
+                } else {
+                    println!("✗ Wrong! The answer was:\n{}", answer);
+                    incorrect.push((question.clone(), answer.clone()));
+                    data.mark_answer(category_name, question, false);
+                }
+            }
+        }
+
+        wait_for_enter_and_clear();
+    }
+
+    Ok((correct, incorrect))
+}
+
+fn run_reinforcement_mode(data: &mut QuizData, api_key: &str) -> io::Result<()> {
+    display_categories(data);
+    
+    if data.categories.is_empty() {
+        println!("\nNo categories available.");
+        wait_for_enter_and_clear();
+        return Ok(());
+    }
+
+    println!("\nEnter category name for reinforcement mode (or 'cancel' to go back):");
+    let category_input = read_line("Category: ")?;
+    
+    if category_input == "cancel" {
+        return Ok(());
+    }
+
+    if let Some(category_name) = data.find_category_name(&category_input) {
+        let wrong_questions = data.get_wrong_questions(&category_name);
+
+        if wrong_questions.is_empty() {
+            println!("\n✓ Great! No questions marked for reinforcement in '{}'.", category_name);
+            println!("You're doing well! Keep practicing to maintain your knowledge.");
+            wait_for_enter_and_clear();
+            return Ok(());
+        }
+
+        println!("\n Found {} questions you need to review.", wrong_questions.len());
+        println!("Generating targeted reinforcement questions based on your mistakes...\n");
+
+        let client = reqwest::blocking::Client::new();
+
+        // Combine original wrong questions with generated reinforcement questions
+        match generate_reinforcement_questions(&client, &wrong_questions, api_key) {
+            Ok(generated_reinforcement) => {
+                let mut combined_quiz = wrong_questions.clone();
+                combined_quiz.extend(generated_reinforcement);
+                
+                println!("✓ Generated {} reinforcement questions\n", combined_quiz.len() - wrong_questions.len());
+                println!("Starting reinforcement quiz...");
+                println!("(Focus on understanding these concepts better)\n");
+
+                let (correct, incorrect) = run_generated_quiz(
+                    combined_quiz.clone(),
+                    &category_name,
+                    data,
+                    api_key,
+                )?;
+
+                // Show reinforcement session summary
+                let total = correct.len() + incorrect.len();
+                let accuracy = if total > 0 {
+                    (correct.len() as f32 / total as f32) * 100.0
+                } else {
+                    0.0
+                };
+
+                println!("\n╔════════════════════════════════════╗");
+                println!("║   Reinforcement Session Summary    ║");
+                println!("╚════════════════════════════════════╝");
+                println!("\nCorrect: {}/{} ({:.1}%)", correct.len(), total, accuracy);
+                println!("Incorrect: {}", incorrect.len());
+
+                // Check which questions user has now learnt
+                let mut learnt_questions = Vec::new();
+                for (q, _) in &correct {
+                    if data.check_if_learnt(&category_name, q) {
+                        learnt_questions.push(q.clone());
+                    }
+                }
+
+                if !learnt_questions.is_empty() {
+                    println!("\n🎉 Great progress! You've mastered {} question(s):", learnt_questions.len());
+                    for q in &learnt_questions {
+                        println!("  ✓ {}", q);
+                    }
+                    data.save()?;
+                } else if accuracy >= 80.0 {
+                    println!("\n📈 Excellent! You're getting closer to mastering these topics!");
+                    println!("Keep practicing reinforcement mode to solidify your understanding.");
+                    data.save()?;
+                } else {
+                    println!("\n💡 Keep practicing! Reinforcement mode will help you improve.");
+                    println!("Focus on understanding the concepts, not just memorizing answers.");
+                    data.save()?;
+                }
+            }
+            Err(e) => {
+                println!("❌ Error generating reinforcement questions: {}", e);
+            }
+        }
+
+        wait_for_enter_and_clear();
+    } else {
+        println!("Error: Category '{}' not found.", category_input);
+        println!("Please enter an exact category name from the list above (case insensitive).");
+        wait_for_enter_and_clear();
+    }
+
+    Ok(())
+}
+
+fn generate_questions_for_category(data: &mut QuizData, api_key: &str) -> io::Result<()> {
+    display_categories(data);
+    
+    if data.categories.is_empty() {
+        println!("\nNo categories available. Please add questions first.");
+        wait_for_enter_and_clear();
+        return Ok(());
+    }
+
+    println!("\nEnter category name to generate questions for (or 'cancel' to go back):");
+    let category_input = read_line("Category: ")?;
+    
+    if category_input == "cancel" {
+        return Ok(());
+    }
+
+    if let Some(category_name) = data.find_category_name(&category_input) {
+        let existing_questions = data.get_category(&category_name).unwrap().clone();
+        
+        if existing_questions.is_empty() {
+            println!("\nThis category has no questions yet. Add some questions first before generating follow-ups.");
+            wait_for_enter_and_clear();
+            return Ok(());
+        }
+
+        println!("\nHow many follow-up questions would you like to generate? (1-10)");
+        let num_str = read_line("Number of questions: ")?;
+        
+        let num_questions: usize = match num_str.parse() {
+            Ok(n) if n >= 1 && n <= 10 => n,
+            _ => {
+                println!("Invalid input. Please enter a number between 1 and 10.");
+                wait_for_enter_and_clear();
+                return Ok(());
+            }
+        };
+
+        println!("\nWhat difficulty level would you like?");
+        println!("1. Easy");
+        println!("2. Moderate");
+        println!("3. Difficult");
+        let difficulty_choice = read_line("Choose (1-3): ")?;
+
+        let difficulty = match difficulty_choice.as_str() {
+            "1" => "easy",
+            "2" => "moderate",
+            "3" => "difficult",
+            _ => {
+                println!("Invalid choice. Defaulting to moderate.");
+                "moderate"
+            }
+        };
+
+        println!("\n⏳ Generating {} {} follow-up questions for '{}'...", num_questions, difficulty, category_name);
+        println!("This may take a moment...\n");
+
+        let client = reqwest::blocking::Client::new();
+        
+        match generate_follow_up_questions(&client, &existing_questions, num_questions, difficulty, api_key) {
+            Ok(generated_questions) => {
+                println!("✓ Successfully generated {} questions!\n", generated_questions.len());
+                
+                let (_, _) = run_generated_quiz(generated_questions.clone(), &category_name, data, api_key)?;
+
+                println!("\nWould you like to add these {} generated questions to the '{}' category? (yes/no):", generated_questions.len(), category_name);
+                let confirmation = read_line("Your choice: ")?;
+                
+                if confirmation.to_lowercase() == "yes" {
+                    if let Some(cat_questions) = data.get_category_mut(&category_name) {
+                        for (q, a) in generated_questions {
+                            cat_questions.push((q, a));
+                        }
+                        println!("\n✓ Added all generated questions to '{}'!", category_name);
+                        data.save()?;
+                    }
+                } else {
+                    println!("\nGenerated questions discarded.");
+                }
+            }
+            Err(e) => {
+                println!("❌ Error generating questions: {}", e);
+            }
+        }
+
+        wait_for_enter_and_clear();
+    } else {
+        println!("Error: Category '{}' not found.", category_input);
+        println!("Please enter an exact category name from the list above (case insensitive).");
+        wait_for_enter_and_clear();
+    }
+
+    Ok(())
+}
+
 fn view_and_edit_questions(data: &mut QuizData) -> io::Result<()> {
     loop {
         display_categories(data);
@@ -387,14 +921,13 @@ fn view_and_edit_questions(data: &mut QuizData) -> io::Result<()> {
         }
 
         if let Some(category) = data.find_category_name(&category_input) {
-            // Category found, proceed to edit menu
             edit_category_questions(data, &category)?;
             break;
         } else {
             println!("Error: Category '{}' not found.", category_input);
             println!("Please enter an exact category name from the list above (case insensitive).");
             wait_for_enter_and_clear();
-            continue; // Loop back to show categories again
+            continue;
         }
     }
 
@@ -403,7 +936,7 @@ fn view_and_edit_questions(data: &mut QuizData) -> io::Result<()> {
 
 fn edit_category_questions(data: &mut QuizData, category: &str) -> io::Result<()> {
     loop {
-        print!("\x1B[2J\x1B[H"); // Clear screen
+        print!("\x1B[2J\x1B[H");
         
         let questions = data.categories.get(category).unwrap();
         
@@ -415,8 +948,28 @@ fn edit_category_questions(data: &mut QuizData, category: &str) -> io::Result<()
             println!("  (No questions in this category)");
         } else {
             for (idx, (q, a)) in questions.iter().enumerate() {
+                let key = QuizData::get_question_key(category, q);
+                let stats = data.question_stats.get(&key);
+                
+                let status = if let Some(s) = stats {
+                    if s.marked_for_reinforcement {
+                        "⚠️ NEEDS REVIEW"
+                    } else if s.incorrect_count > 0 {
+                        "📚 LEARNING"
+                    } else if s.correct_count >= 2 {
+                        "✓ MASTERED"
+                    } else {
+                        "🆕 NEW"
+                    }
+                } else {
+                    "🆕 NEW"
+                };
+
                 println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-                println!("Question #{}", idx + 1);
+                println!("Question #{} [{}]", idx + 1, status);
+                if let Some(s) = stats {
+                    println!("  Correct: {} | Incorrect: {}", s.correct_count, s.incorrect_count);
+                }
                 println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
                 println!("Q: {}", q);
                 println!("A: {}", a);
@@ -437,7 +990,6 @@ fn edit_category_questions(data: &mut QuizData, category: &str) -> io::Result<()
             break;
         }
 
-        // Check for delete command
         if input.starts_with("delete ") {
             let num_str = input.trim_start_matches("delete ").trim();
             if let Ok(num) = num_str.parse::<usize>() {
@@ -459,7 +1011,6 @@ fn edit_category_questions(data: &mut QuizData, category: &str) -> io::Result<()
             continue;
         }
 
-        // Try to parse as question number to edit
         if let Ok(num) = input.parse::<usize>() {
             let questions = data.categories.get(category).unwrap();
             if num > 0 && num <= questions.len() {
@@ -513,14 +1064,12 @@ fn select_category_for_quiz(data: &QuizData) -> Option<(String, Vec<(String, Str
         return None;
     }
 
-    // If only one category exists, automatically select it
     if data.categories.len() == 1 {
         let (category_name, questions) = data.categories.iter().next().unwrap();
         println!("\nAuto-selecting only category: {}", category_name);
         return Some((category_name.clone(), questions.clone()));
     }
 
-    // Multiple categories - show selection menu
     loop {
         display_categories(data);
 
@@ -537,7 +1086,6 @@ fn select_category_for_quiz(data: &QuizData) -> Option<(String, Vec<(String, Str
         }  
 
         if choice.to_lowercase() == "all" {
-            // Combine all questions from all categories
             let mut all_questions = Vec::new();
             for questions in data.categories.values() {
                 all_questions.extend(questions.clone());
@@ -552,12 +1100,11 @@ fn select_category_for_quiz(data: &QuizData) -> Option<(String, Vec<(String, Str
             println!("Error: Category '{}' not found.", choice);
             println!("Please enter an exact category name from the list above (case insensitive), or type 'all' or 'cancel'.");
             wait_for_enter_and_clear();
-            // Loop continues to show categories again
         }
     }
 }
 
-fn run_quiz(data: &QuizData, api_key: &str) -> io::Result<()> {
+fn run_quiz(data: &mut QuizData, api_key: &str) -> io::Result<()> {
     let (category_name, arr) = match select_category_for_quiz(data) {
         Some(result) => result,
         None => return Ok(()),
@@ -577,6 +1124,8 @@ fn run_quiz(data: &QuizData, api_key: &str) -> io::Result<()> {
     let mut question_order: Vec<usize> = (0..arr.len()).collect();
     question_order.shuffle(&mut rand::thread_rng());
     let mut current_position = 0;
+    let mut correct_count = 0;
+    let mut incorrect_count = 0;
 
     loop {
         if current_position >= question_order.len() {
@@ -606,18 +1155,26 @@ fn run_quiz(data: &QuizData, api_key: &str) -> io::Result<()> {
         match check_answer_with_groq(&client, question, answer, user_answer.trim(), api_key) {
             Ok(is_correct) => {
                 if is_correct {
-                    println!("Correct! Your answer is semantically accurate.");
+                    println!("✓ Correct! Your answer is semantically accurate.");
+                    correct_count += 1;
+                    data.mark_answer(&category_name, question, true);
                 } else {
-                    println!("Incorrect. Expected answer:\n{}", answer);
+                    println!("✗ Incorrect. Expected answer:\n{}", answer);
+                    incorrect_count += 1;
+                    data.mark_answer(&category_name, question, false);
                 }
             }
             Err(e) => {
                 println!("Error checking answer: {}", e);
                 println!("Falling back to exact match...");
                 if user_answer.trim() == answer {
-                    println!("Correct!");
+                    println!("✓ Correct!");
+                    correct_count += 1;
+                    data.mark_answer(&category_name, question, true);
                 } else {
-                    println!("Wrong! The answer was:\n{}", answer);
+                    println!("✗ Wrong! The answer was:\n{}", answer);
+                    incorrect_count += 1;
+                    data.mark_answer(&category_name, question, false);
                 }
             }
         }
@@ -625,6 +1182,18 @@ fn run_quiz(data: &QuizData, api_key: &str) -> io::Result<()> {
         wait_for_enter_and_clear();
     }
 
+    data.save()?;
+    println!("\n╔════════════════════════════════════╗");
+    println!("║       Session Summary              ║");
+    println!("╚════════════════════════════════════╝");
+    println!("Correct: {}", correct_count);
+    println!("Incorrect: {}", incorrect_count);
+    if correct_count + incorrect_count > 0 {
+        let accuracy = (correct_count as f32 / (correct_count + incorrect_count) as f32) * 100.0;
+        println!("Accuracy: {:.1}%", accuracy);
+    }
+    
+    wait_for_enter_and_clear();
     Ok(())
 }
 
@@ -638,8 +1207,10 @@ fn main_menu(data: &mut QuizData, api_key: &str) -> io::Result<bool> {
     println!("\n1. Add Questions");
     println!("2. View/Edit Questions");
     println!("3. Start Quiz");
-    println!("4. View Categories");
-    println!("5. Exit");
+    println!("4. Generate Follow-up Questions");
+    println!("5. Reinforcement Mode");
+    println!("6. View Categories");
+    println!("7. Exit");
     println!("\nChoice: ");
 
     let mut choice = String::new();
@@ -656,10 +1227,16 @@ fn main_menu(data: &mut QuizData, api_key: &str) -> io::Result<bool> {
             run_quiz(data, api_key)?;
         }
         "4" => {
+            generate_questions_for_category(data, api_key)?;
+        }
+        "5" => {
+            run_reinforcement_mode(data, api_key)?;
+        }
+        "6" => {
             display_categories(data);
             wait_for_enter_and_clear();
         }
-        "5" => {
+        "7" => {
             println!("\nGoodbye!");
             return Ok(false);
         }
@@ -680,7 +1257,7 @@ fn main() {
     let mut data = QuizData::load();
 
     loop {
-        match main_menu(&mut data, &api_key) {
+        match main_menu(&mut data, api_key.as_str()) {
             Ok(true) => continue,
             Ok(false) => break,
             Err(e) => {
