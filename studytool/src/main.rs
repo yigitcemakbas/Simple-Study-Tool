@@ -35,7 +35,7 @@ impl QuizData {
                 Ok(content) => {
                     match serde_json::from_str(&content) {
                         Ok(data) => {
-                            println!("✓ Loaded existing quiz data from {}", DATA_FILE);
+                            println!("Loaded existing quiz data from {}", DATA_FILE);
                             return data;
                         }
                         Err(e) => println!("Error parsing {}: {}", DATA_FILE, e),
@@ -52,7 +52,7 @@ impl QuizData {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
         fs::write(DATA_FILE, json)?;
-        println!("✓ Saved to {}", DATA_FILE);
+        println!("Saved to {}", DATA_FILE);
         Ok(())
     }
 
@@ -174,19 +174,38 @@ fn read_input(prompt: &str) -> io::Result<String> {
     let _guard = RawModeGuard::new()?;
     let mut buffer = String::new();
 
-    fn count_lines(s: &str) -> usize {
-        if s.is_empty() {
-            1
-        } else {
-            s.chars().filter(|&c| c == '\n').count() + 1
+    fn count_displayed_lines(prompt: &str, s: &str) -> usize {
+        let term_width = crossterm::terminal::size().map(|(w, _)| w as usize).unwrap_or(80);
+
+        let first_line_content = format!("{}{}", prompt, s.split('\n').next().unwrap_or(""));
+        let first_line_count = (first_line_content.len() + term_width - 1) / term_width;
+
+        let mut total_lines = first_line_count;
+        for line in s.split('\n').skip(1) {
+            let line_count = if line.is_empty() {
+                1
+            } else {
+                (line.len() + term_width - 1) / term_width
+            };
+            total_lines += line_count;
         }
+
+        total_lines.max(1)
     }
 
-    fn full_redraw(stdout: &mut io::Stdout, prompt: &str, buf: &str, prev_line_count: usize) -> io::Result<()> {
-        if prev_line_count > 1 {
-            execute!(stdout, MoveUp((prev_line_count - 1) as u16))?;
+    fn full_redraw(
+        stdout: &mut io::Stdout,
+        prompt: &str,
+        buf: &str,
+        prev_displayed_lines: usize,
+    ) -> io::Result<()> {
+        execute!(stdout, MoveToColumn(0))?;
+        if prev_displayed_lines > 1 {
+            execute!(stdout, MoveUp((prev_displayed_lines - 1) as u16))?;
         }
-        execute!(stdout, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
+       
+        execute!(stdout, Clear(ClearType::FromCursorDown))?;
+
         print!("{prompt}");
         for (i, line) in buf.split('\n').enumerate() {
             if i > 0 {
@@ -197,7 +216,7 @@ fn read_input(prompt: &str) -> io::Result<String> {
         stdout.flush()
     }
 
-    let mut prev_line_count: usize = 1;
+    let mut last_displayed_lines: usize = 1;
 
     loop {
         match event::read()? {
@@ -206,51 +225,51 @@ fn read_input(prompt: &str) -> io::Result<String> {
                 modifiers,
                 kind: KeyEventKind::Press,
                 ..
-            }) => {
-                match code {
-                    KeyCode::Char(c) => {
-                        buffer.push(c);
+            }) => match code {
+                KeyCode::Char(c) => {
+                    buffer.push(c);
 
-                        if buffer.ends_with("newline") {
-                            for _ in 0..7 {
-                                buffer.pop();
-                            }
-                            buffer.push('\n');
-                            full_redraw(&mut stdout, prompt, &buffer, prev_line_count)?;
-                            prev_line_count = count_lines(&buffer);
-                        } else {
-                            print!("{c}");
-                            stdout.flush()?;
+                    if buffer.ends_with("newline") {
+                        for _ in 0..7 {
+                            buffer.pop();
                         }
+                        buffer.push('\n');
+                        full_redraw(&mut stdout, prompt, &buffer, last_displayed_lines)?;
+                    } else {
+                        print!("{c}");
+                        stdout.flush()?;
                     }
-                    KeyCode::Backspace => {
-                        if buffer.pop().is_some() {
-                            full_redraw(&mut stdout, prompt, &buffer, prev_line_count)?;
-                            prev_line_count = count_lines(&buffer);
-                        }
-                    }
-                    KeyCode::Enter => {
-                        if modifiers.contains(KeyModifiers::SHIFT) {
-                            buffer.push('\n');
-                            print!("\r\n");
-                            stdout.flush()?;
-                            prev_line_count = count_lines(&buffer);
-                        } else {
-                            print!("\r\n");
-                            stdout.flush()?;
-                            return Ok(buffer.trim_end_matches('\r').to_string());
-                        }
-                    }
-                    KeyCode::Esc => {
-                        return Ok(buffer);
-                    }
-                    _ => {}
+
+                    last_displayed_lines = count_displayed_lines(prompt, &buffer);
                 }
-            }
+                KeyCode::Backspace => {
+                    if buffer.pop().is_some() {
+                        full_redraw(&mut stdout, prompt, &buffer, last_displayed_lines)?;
+                        last_displayed_lines = count_displayed_lines(prompt, &buffer);
+                    }
+                }
+                KeyCode::Enter => {
+                    if modifiers.contains(KeyModifiers::SHIFT) {
+                        buffer.push('\n');
+                        print!("\r\n");
+                        stdout.flush()?;
+                        last_displayed_lines = count_displayed_lines(prompt, &buffer);
+                    } else {
+                        print!("\r\n");
+                        stdout.flush()?;
+                        return Ok(buffer.trim_end_matches('\r').to_string());
+                    }
+                }
+                KeyCode::Esc => {
+                    return Ok(buffer);
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
 }
+                  
 
 fn read_line(prompt: &str) -> io::Result<String> {
     print!("{}", prompt);
@@ -273,7 +292,7 @@ fn wait_for_enter_and_clear() {
 }
 
 fn display_categories(data: &QuizData) {
-    println!("\n📚 Available Categories:");
+    println!("\nAvailable Categories:");
     println!("═══════════════════════════════");
     
     if data.categories.is_empty() {
@@ -304,10 +323,10 @@ fn add_questions_to_category(data: &mut QuizData) -> io::Result<()> {
 
     // Find existing category or use the input as new category name
     let category = if let Some(existing_name) = data.find_category_name(&category_input) {
-        println!("✓ Found existing category: {}", existing_name);
+        println!("Found existing category: {}", existing_name);
         existing_name
     } else {
-        println!("✓ Creating new category: {}", category_input);
+        println!("Creating new category: {}", category_input);
         category_input.clone()
     };
 
@@ -340,11 +359,11 @@ fn add_questions_to_category(data: &mut QuizData) -> io::Result<()> {
         }
 
         questions.push((question, answer));
-        println!("✓ Added as Question #{}! Total in '{}': {}", questions.len(), category, questions.len());
+        println!("Added as Question #{}! Total in '{}': {}", questions.len(), category, questions.len());
     }
 
     let added = questions.len() - initial_count;
-    println!("\n✓ Added {} new question(s) to '{}'", added, category);
+    println!("\nAdded {} new question(s) to '{}'", added, category);
     
     data.save()?;
     Ok(())
@@ -372,7 +391,7 @@ fn view_and_edit_questions(data: &mut QuizData) -> io::Result<()> {
             edit_category_questions(data, &category)?;
             break;
         } else {
-            println!("❌ Error: Category '{}' not found.", category_input);
+            println!("Error: Category '{}' not found.", category_input);
             println!("Please enter an exact category name from the list above (case insensitive).");
             wait_for_enter_and_clear();
             continue; // Loop back to show categories again
@@ -497,7 +516,7 @@ fn select_category_for_quiz(data: &QuizData) -> Option<(String, Vec<(String, Str
     // If only one category exists, automatically select it
     if data.categories.len() == 1 {
         let (category_name, questions) = data.categories.iter().next().unwrap();
-        println!("\n✓ Auto-selecting only category: {}", category_name);
+        println!("\nAuto-selecting only category: {}", category_name);
         return Some((category_name.clone(), questions.clone()));
     }
 
@@ -515,7 +534,7 @@ fn select_category_for_quiz(data: &QuizData) -> Option<(String, Vec<(String, Str
         
         if choice == "cancel" {
             return None;
-        }
+        }  
 
         if choice.to_lowercase() == "all" {
             // Combine all questions from all categories
@@ -530,7 +549,7 @@ fn select_category_for_quiz(data: &QuizData) -> Option<(String, Vec<(String, Str
             let questions = data.categories.get(&category_name).unwrap();
             return Some((category_name.clone(), questions.clone()));
         } else {
-            println!("❌ Error: Category '{}' not found.", choice);
+            println!("Error: Category '{}' not found.", choice);
             println!("Please enter an exact category name from the list above (case insensitive), or type 'all' or 'cancel'.");
             wait_for_enter_and_clear();
             // Loop continues to show categories again
@@ -561,7 +580,7 @@ fn run_quiz(data: &QuizData, api_key: &str) -> io::Result<()> {
 
     loop {
         if current_position >= question_order.len() {
-            println!("\n🔄 All questions completed! Reshuffling...\n");
+            println!("\nAll questions completed! Reshuffling...\n");
             question_order.shuffle(&mut rand::thread_rng());
             current_position = 0;
         }
@@ -572,7 +591,7 @@ fn run_quiz(data: &QuizData, api_key: &str) -> io::Result<()> {
         let (question, answer) = &arr[index];
 
         println!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-        println!("📝 Question {}/{}", current_position, arr.len());
+        println!("Question {}/{}", current_position, arr.len());
         println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
         println!("{}", question);
         println!();
@@ -583,7 +602,7 @@ fn run_quiz(data: &QuizData, api_key: &str) -> io::Result<()> {
             break;
         }
 
-        println!("⏳ Checking...");
+        println!("Checking...");
         match check_answer_with_groq(&client, question, answer, user_answer.trim(), api_key) {
             Ok(is_correct) => {
                 if is_correct {
@@ -610,9 +629,12 @@ fn run_quiz(data: &QuizData, api_key: &str) -> io::Result<()> {
 }
 
 fn main_menu(data: &mut QuizData, api_key: &str) -> io::Result<bool> {
-    println!("\n╔════════════════════════════════════╗");
-    println!("║     GROQ QUIZ ASSISTANT            ║");
-    println!("╚════════════════════════════════════╝");
+    println!("_____ __            __            ____            __    __     ");
+    println!("/ ___// /___  ______/ /_  __      / __ )__  ______/ /___/ /_  __");
+    println!("\\__ \\/ __/ / / / __  / / / /_____/ __  / / / / __  / __  / / / /");
+    println!("___/ / /_/ /_/ / /_/ / /_/ /_____/ /_/ / /_/ / /_/ / /_/ / /_/ / ");
+    println!("/____/\\__/\\__,_/\\__,_/\\__, /     /_____/\\__,_/\\__,_/\\__,_/\\__, /  ");
+    println!("                    /____/                              /____/   ");
     println!("\n1. Add Questions");
     println!("2. View/Edit Questions");
     println!("3. Start Quiz");
@@ -638,7 +660,7 @@ fn main_menu(data: &mut QuizData, api_key: &str) -> io::Result<bool> {
             wait_for_enter_and_clear();
         }
         "5" => {
-            println!("\n👋 Goodbye!");
+            println!("\nGoodbye!");
             return Ok(false);
         }
         _ => {
