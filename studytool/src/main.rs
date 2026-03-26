@@ -678,11 +678,11 @@ fn run_generated_quiz(
         match check_answer_with_groq(&client, question, answer, user_answer.trim(), api_key) {
             Ok(is_correct) => {
                 if is_correct {
-                    println!("✓ Correct! Your answer is semantically accurate.");
+                    println!("Correct! Your answer is semantically accurate.");
                     correct.push((question.clone(), answer.clone()));
                     data.mark_answer(category_name, question, true);
                 } else {
-                    println!("✗ Incorrect. Expected answer:\n{}", answer);
+                    println!("Incorrect. Expected answer:\n{}", answer);
                     incorrect.push((question.clone(), answer.clone()));
                     data.mark_answer(category_name, question, false);
                 }
@@ -691,11 +691,11 @@ fn run_generated_quiz(
                 println!("Error checking answer: {}", e);
                 println!("Falling back to exact match...");
                 if user_answer.trim() == answer {
-                    println!("✓ Correct!");
+                    println!("Correct!");
                     correct.push((question.clone(), answer.clone()));
                     data.mark_answer(category_name, question, true);
                 } else {
-                    println!("✗ Wrong! The answer was:\n{}", answer);
+                    println!("Wrong! The answer was:\n{}", answer);
                     incorrect.push((question.clone(), answer.clone()));
                     data.mark_answer(category_name, question, false);
                 }
@@ -728,13 +728,13 @@ fn run_reinforcement_mode(data: &mut QuizData, api_key: &str) -> io::Result<()> 
         let wrong_questions = data.get_wrong_questions(&category_name);
 
         if wrong_questions.is_empty() {
-            println!("\n✓ Great! No questions marked for reinforcement in '{}'.", category_name);
+            println!("\nGreat! No questions marked for reinforcement in '{}'.", category_name);
             println!("You're doing well! Keep practicing to maintain your knowledge.");
             wait_for_enter_and_clear();
             return Ok(());
         }
 
-        println!("\n Found {} questions you need to review.", wrong_questions.len());
+        println!("\nFound {} questions you need to review.", wrong_questions.len());
         println!("Generating targeted reinforcement questions based on your mistakes...\n");
 
         let client = reqwest::blocking::Client::new();
@@ -745,7 +745,7 @@ fn run_reinforcement_mode(data: &mut QuizData, api_key: &str) -> io::Result<()> 
                 let mut combined_quiz = wrong_questions.clone();
                 combined_quiz.extend(generated_reinforcement);
                 
-                println!("✓ Generated {} reinforcement questions\n", combined_quiz.len() - wrong_questions.len());
+                println!("Generated {} reinforcement questions\n", combined_quiz.len() - wrong_questions.len());
                 println!("Starting reinforcement quiz...");
                 println!("(Focus on understanding these concepts better)\n");
 
@@ -779,23 +779,23 @@ fn run_reinforcement_mode(data: &mut QuizData, api_key: &str) -> io::Result<()> 
                 }
 
                 if !learnt_questions.is_empty() {
-                    println!("\n🎉 Great progress! You've mastered {} question(s):", learnt_questions.len());
+                    println!("\nGreat progress! You've mastered {} question(s):", learnt_questions.len());
                     for q in &learnt_questions {
-                        println!("  ✓ {}", q);
+                        println!("  • {}", q);
                     }
                     data.save()?;
                 } else if accuracy >= 80.0 {
-                    println!("\n📈 Excellent! You're getting closer to mastering these topics!");
+                    println!("\nExcellent! You're getting closer to mastering these topics!");
                     println!("Keep practicing reinforcement mode to solidify your understanding.");
                     data.save()?;
                 } else {
-                    println!("\n💡 Keep practicing! Reinforcement mode will help you improve.");
+                    println!("\nKeep practicing! Reinforcement mode will help you improve.");
                     println!("Focus on understanding the concepts, not just memorizing answers.");
                     data.save()?;
                 }
             }
             Err(e) => {
-                println!("❌ Error generating reinforcement questions: {}", e);
+                println!("Error generating reinforcement questions: {}", e);
             }
         }
 
@@ -862,14 +862,14 @@ fn generate_questions_for_category(data: &mut QuizData, api_key: &str) -> io::Re
             }
         };
 
-        println!("\n⏳ Generating {} {} follow-up questions for '{}'...", num_questions, difficulty, category_name);
+        println!("\nGenerating {} {} follow-up questions for '{}'...", num_questions, difficulty, category_name);
         println!("This may take a moment...\n");
 
         let client = reqwest::blocking::Client::new();
         
         match generate_follow_up_questions(&client, &existing_questions, num_questions, difficulty, api_key) {
             Ok(generated_questions) => {
-                println!("✓ Successfully generated {} questions!\n", generated_questions.len());
+                println!("Successfully generated {} questions!\n", generated_questions.len());
                 
                 let (_, _) = run_generated_quiz(generated_questions.clone(), &category_name, data, api_key)?;
 
@@ -881,7 +881,7 @@ fn generate_questions_for_category(data: &mut QuizData, api_key: &str) -> io::Re
                         for (q, a) in generated_questions {
                             cat_questions.push((q, a));
                         }
-                        println!("\n✓ Added all generated questions to '{}'!", category_name);
+                        println!("\nAdded all generated questions to '{}'!", category_name);
                         data.save()?;
                     }
                 } else {
@@ -889,7 +889,7 @@ fn generate_questions_for_category(data: &mut QuizData, api_key: &str) -> io::Re
                 }
             }
             Err(e) => {
-                println!("❌ Error generating questions: {}", e);
+                println!("Error generating questions: {}", e);
             }
         }
 
@@ -953,16 +953,16 @@ fn edit_category_questions(data: &mut QuizData, category: &str) -> io::Result<()
                 
                 let status = if let Some(s) = stats {
                     if s.marked_for_reinforcement {
-                        "⚠️ NEEDS REVIEW"
+                        "NEEDS REVIEW"
                     } else if s.incorrect_count > 0 {
-                        "📚 LEARNING"
+                        "LEARNING"
                     } else if s.correct_count >= 2 {
-                        "✓ MASTERED"
+                        "MASTERED"
                     } else {
-                        "🆕 NEW"
+                        "NEW"
                     }
                 } else {
-                    "🆕 NEW"
+                    "NEW"
                 };
 
                 println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
@@ -1016,7 +1016,7 @@ fn edit_category_questions(data: &mut QuizData, category: &str) -> io::Result<()
             if num > 0 && num <= questions.len() {
                 println!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
                 println!("Editing Question #{}", num);
-                println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+                println!("━━━━━━━━━━━━━━━━━━���━━━━━━━━━━━");
                 
                 let questions = data.categories.get_mut(category).unwrap();
                 let (old_q, old_a) = &questions[num - 1];
@@ -1155,11 +1155,11 @@ fn run_quiz(data: &mut QuizData, api_key: &str) -> io::Result<()> {
         match check_answer_with_groq(&client, question, answer, user_answer.trim(), api_key) {
             Ok(is_correct) => {
                 if is_correct {
-                    println!("✓ Correct! Your answer is semantically accurate.");
+                    println!("Correct! Your answer is semantically accurate.");
                     correct_count += 1;
                     data.mark_answer(&category_name, question, true);
                 } else {
-                    println!("✗ Incorrect. Expected answer:\n{}", answer);
+                    println!("Incorrect. Expected answer:\n{}", answer);
                     incorrect_count += 1;
                     data.mark_answer(&category_name, question, false);
                 }
@@ -1168,11 +1168,11 @@ fn run_quiz(data: &mut QuizData, api_key: &str) -> io::Result<()> {
                 println!("Error checking answer: {}", e);
                 println!("Falling back to exact match...");
                 if user_answer.trim() == answer {
-                    println!("✓ Correct!");
+                    println!("Correct!");
                     correct_count += 1;
                     data.mark_answer(&category_name, question, true);
                 } else {
-                    println!("✗ Wrong! The answer was:\n{}", answer);
+                    println!("Wrong! The answer was:\n{}", answer);
                     incorrect_count += 1;
                     data.mark_answer(&category_name, question, false);
                 }
